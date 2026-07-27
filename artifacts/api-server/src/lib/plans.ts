@@ -8,7 +8,7 @@ export type PlanConfig = {
 };
 
 export const PLANS: Record<PlanName, PlanConfig> = {
-  free: { name: "free", label: "Free", maxLicenseKeys: 50, maxFfaScripts: 0 },
+  free: { name: "free", label: "Free", maxLicenseKeys: 75, maxFfaScripts: 0 },
   basic: { name: "basic", label: "Basic", maxLicenseKeys: 300, maxFfaScripts: -1 },
   pro: { name: "pro", label: "Pro", maxLicenseKeys: 700, maxFfaScripts: -1 },
   premium: { name: "premium", label: "Premium", maxLicenseKeys: 1250, maxFfaScripts: -1 },

@@ -21,7 +21,7 @@ import {
   type TextChannel,
   type Guild,
 } from "discord.js";
-import { eq, and, inArray, sql, gte } from "drizzle-orm";
+import { eq, and, inArray, sql, gte, gt, isNull } from "drizzle-orm";
 import {
   db,
   dashboardKeysTable,
@@ -39,6 +39,12 @@ import { addThirtyDays, addSevenDays, TWELVE_HOURS_MS } from "../lib/time";
 import { inferLoaderDomain } from "../routes/loader";
 import { isValidPlan, getPlanConfig, hasReachedLicenseKeyLimit } from "../lib/plans";
 import { ADMIN_KEY, markDashboardKeyUsed } from "../lib/dashboardAuth";
+import {
+  canCreateFreeKey,
+  canCreateFreePanel,
+  recordFreeKeyCreation,
+  recordFreePanelCreation,
+} from "../lib/freeAbuse";
 import type { PlanName } from "@workspace/db";
 
 const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
@@ -93,6 +99,10 @@ const FORCE_HWID_RESET_COMMAND = new SlashCommandBuilder()
 const FREE_COMMAND = new SlashCommandBuilder()
   .setName("free")
   .setDescription("Start a 7-day free trial for this server (admin only)");
+
+const FREE_KEY_COMMAND = new SlashCommandBuilder()
+  .setName("freekey")
+  .setDescription("Post an embed where members can claim this server's one-time free key (admin only)");
 
 const SETLOGS_COMMAND = new SlashCommandBuilder()
   .setName("setlogs")
@@ -198,6 +208,7 @@ const commands = [
   PANEL_COMMAND.toJSON(),
   FORCE_HWID_RESET_COMMAND.toJSON(),
   FREE_COMMAND.toJSON(),
+  FREE_KEY_COMMAND.toJSON(),
   SETLOGS_COMMAND.toJSON(),
   SETROLE_COMMAND.toJSON(),
   BLACKLIST_COMMAND.toJSON(),
@@ -293,7 +304,12 @@ async function isGuildAuthenticated(guildId: string | null): Promise<boolean> {
 async function handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
   // /login is public so server admins can authenticate the bot.
   // /123 is owner-only and works in any context (DM or guild).
-  if (interaction.commandName !== "login" && interaction.commandName !== "123" && !(await isGuildAuthenticated(interaction.guildId))) {
+  if (
+    interaction.commandName !== "login" &&
+    interaction.commandName !== "123" &&
+    interaction.commandName !== "freekey" &&
+    !(await isGuildAuthenticated(interaction.guildId))
+  ) {
     await interaction.reply({
       content: "❌ This server is not authenticated. Use `/login <key>` within 15 minutes after inviting the bot.",
       ephemeral: true,
@@ -303,7 +319,27 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
 
   // Every command except /login stays admin-only (Discord Administrator / Manage Guild).
   // /123 is owner-only and bypasses the admin check.
-  if (interaction.commandName !== "login" && interaction.commandName !== "123" && !isAdmin(interaction)) {
+  if (
+    interaction.commandName !== "login" &&
+    interaction.commandName !== "123" &&
+    !isAdmin(interaction) &&
+    !["createkey", "panel"].includes(interaction.commandName)
+  ) {
+    await interaction.reply({ content: "❌ Admin only.", ephemeral: true });
+    return;
+  }
+
+  if (["createkey", "panel"].includes(interaction.commandName) && !isAdmin(interaction)) {
+    const session = await getDiscordSession(interaction.user.id);
+    if (!session || (session.guildId && session.guildId !== interaction.guildId)) {
+      await interaction.reply({
+        content: "❌ Use `/login <key>` first. Your Discord login session is missing or expired.",
+        ephemeral: true,
+      });
+      return;
+    }
+  }
+  if (interaction.commandName === "freekey" && !isAdmin(interaction)) {
     await interaction.reply({ content: "❌ Admin only.", ephemeral: true });
     return;
   }
@@ -322,6 +358,9 @@ async function handleCommand(interaction: ChatInputCommandInteraction): Promise<
       break;
     case "free":
       await handleFree(interaction);
+      break;
+    case "freekey":
+      await handleFreeKeyCommand(interaction);
       break;
     case "setlogs":
       await handleSetLogs(interaction);
@@ -375,6 +414,14 @@ async function handleLogin(interaction: ChatInputCommandInteraction): Promise<vo
     return;
   }
 
+  if (guildId && keyRow.plan === "free" && keyRow.usedByGuildId && keyRow.usedByGuildId !== guildId) {
+    await interaction.reply({
+      content: "❌ This free key is already bound to another server.",
+      ephemeral: true,
+    });
+    return;
+  }
+
   await markDashboardKeyUsed(keyRow.id, guildId);
   await upsertDiscordSession(interaction.user.id, keyRow.id, guildId);
 
@@ -410,6 +457,7 @@ async function handleCreateKey(interaction: ChatInputCommandInteraction): Promis
   let allowed = false;
   let plan = getPlanConfig("free");
   let used = 0;
+  let freeTrial: typeof freeTrialsTable.$inferSelect | null = null;
 
   if (isAdmin(interaction)) {
     allowed = true;
@@ -424,7 +472,20 @@ async function handleCreateKey(interaction: ChatInputCommandInteraction): Promis
         dashboardKeyId = keyRow.id;
         plan = getPlanConfig(keyRow.plan as PlanName);
         used = await countLicenseKeysForDashboardKey(keyRow.id);
-        allowed = !hasReachedLicenseKeyLimit(plan.name, used);
+        freeTrial =
+          plan.name === "free"
+            ? (await db
+                .select()
+                .from(freeTrialsTable)
+                .where(eq(freeTrialsTable.dashboardKeyId, keyRow.id))
+                .then((rows) => rows[0] ?? null))
+            : null;
+        const freeCheck = freeTrial ? canCreateFreeKey(freeTrial) : { ok: true as const };
+        allowed = freeCheck.ok && !hasReachedLicenseKeyLimit(plan.name, used);
+        if (!freeCheck.ok) {
+          await interaction.reply({ content: `❌ ${freeCheck.reason}.`, ephemeral: true });
+          return;
+        }
       }
     }
   }
@@ -455,7 +516,17 @@ async function handleCreateKey(interaction: ChatInputCommandInteraction): Promis
     return;
   }
 
-  const expiresAt = addThirtyDays();
+  if (freeTrial && panel.guildId && panel.guildId !== interaction.guildId) {
+    await interaction.reply({
+      content: "❌ This panel belongs to another server. Free-plan keys can only be created for panels in this server.",
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const expiresAt = freeTrial
+    ? new Date(Math.min(freeTrial.expiresAt.getTime(), addThirtyDays().getTime()))
+    : addThirtyDays();
   const [key] = await db
     .insert(licenseKeysTable)
     .values({
@@ -475,6 +546,10 @@ async function handleCreateKey(interaction: ChatInputCommandInteraction): Promis
     dashboardKeyId,
   });
 
+  if (freeTrial) {
+    await recordFreeKeyCreation(freeTrial.guildId, "discord", `discord:${discordUserId}`);
+  }
+
   const newTotal = used + 1;
   const limitText = plan.maxLicenseKeys < 0 ? "unlimited" : `${plan.maxLicenseKeys}`;
 
@@ -489,11 +564,6 @@ async function handleCreateKey(interaction: ChatInputCommandInteraction): Promis
 }
 
 async function handlePanel(interaction: ChatInputCommandInteraction): Promise<void> {
-  if (!isAdmin(interaction)) {
-    await interaction.reply({ content: "❌ Admin only.", ephemeral: true });
-    return;
-  }
-
   const projectName = interaction.options.getString("project_name", true).trim();
   const guildId = interaction.guildId;
   if (!guildId) {
@@ -507,14 +577,65 @@ async function handlePanel(interaction: ChatInputCommandInteraction): Promise<vo
     return;
   }
 
+  const admin = isAdmin(interaction);
+  let freeTrial: typeof freeTrialsTable.$inferSelect | null = null;
+  if (!admin) {
+    const session = await getDiscordSession(interaction.user.id);
+    if (!session) {
+      await interaction.reply({ content: "❌ Use `/login <key>` first.", ephemeral: true });
+      return;
+    }
+    const [keyRow] = await db
+      .select()
+      .from(dashboardKeysTable)
+      .where(eq(dashboardKeysTable.id, session.dashboardKeyId));
+    if (!keyRow || keyRow.status !== "active" || keyRow.expiresAt <= new Date()) {
+      await interaction.reply({ content: "❌ Your dashboard key is inactive or expired.", ephemeral: true });
+      return;
+    }
+    if (keyRow.plan === "free") {
+      freeTrial =
+        (await db
+          .select()
+          .from(freeTrialsTable)
+          .where(eq(freeTrialsTable.dashboardKeyId, keyRow.id))
+          .then((rows) => rows[0] ?? null));
+      if (!freeTrial) {
+        await interaction.reply({ content: "❌ Free trial record not found.", ephemeral: true });
+        return;
+      }
+    }
+  }
+
   // Find or create panel by name.
   let [panel] = await db.select().from(panelsTable).where(eq(panelsTable.name, projectName));
+  let createdNewPanel = false;
   if (!panel) {
+    if (freeTrial) {
+      const check = canCreateFreePanel(freeTrial);
+      if (!check.ok) {
+        await interaction.reply({ content: `❌ ${check.reason}.`, ephemeral: true });
+        return;
+      }
+    }
     const [created] = await db
       .insert(panelsTable)
       .values({ name: projectName, guildId, status: "active", loaderHash: generatePanelLoaderHash() })
       .returning();
     panel = created;
+    createdNewPanel = true;
+  }
+
+  if (panel.guildId && panel.guildId !== guildId) {
+    await interaction.reply({
+      content: "❌ A panel with that name already belongs to another server. Choose a different project name.",
+      ephemeral: true,
+    });
+    return;
+  }
+
+  if (freeTrial && createdNewPanel) {
+    await recordFreePanelCreation(freeTrial.guildId, "discord", `discord:${interaction.user.id}`);
   }
 
   await interaction.deferReply({ ephemeral: true });
@@ -632,9 +753,9 @@ async function handleForceHwidReset(interaction: ChatInputCommandInteraction): P
   });
 }
 
-const FREE_TRIAL_KEYS_MAX = 10;
-const FREE_TRIAL_PANELS_MAX = 1;
-const FREE_TRIAL_DAYS = 3;
+const FREE_TRIAL_KEYS_MAX = 75;
+const FREE_TRIAL_PANELS_MAX = 2;
+const FREE_TRIAL_DAYS = 7;
 const FREE_TRIAL_MIN_MEMBERS = 5;
 const FREE_TRIAL_MIN_GUILD_AGE_HOURS = 24;
 const FREE_TRIAL_COOLDOWN_DAYS = 30;
@@ -774,11 +895,128 @@ async function handleFree(interaction: ChatInputCommandInteraction): Promise<voi
   await interaction.reply({
     content:
       `✅ Free trial active for this server.\n` +
-      `Login key: \`${existing.loginKey}\`\n` +
+      `Use \`/freekey\` to post the one-time Free key button. The key is not displayed in chat.\n` +
       `Keys: **${existing.keysUsed} / ${existing.keysMax}**\n` +
       `Panels: **${existing.panelsUsed} / ${existing.panelsMax}**\n` +
       `Expires: <t:${Math.floor(existing.expiresAt.getTime() / 1000)}:f>\n` +
       `After expiry the bot will leave this server.`,
+    ephemeral: true,
+  });
+}
+
+async function handleFreeKeyCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+  const guildId = interaction.guildId;
+  if (!guildId) {
+    await interaction.reply({ content: "❌ /freekey only works in servers.", ephemeral: true });
+    return;
+  }
+
+  const [trial] = await db
+    .select()
+    .from(freeTrialsTable)
+    .where(eq(freeTrialsTable.guildId, guildId));
+
+  if (!trial || trial.status !== "active" || trial.expiresAt <= new Date()) {
+    await interaction.reply({
+      content: "❌ This server does not have an active free trial. The trial starts when the bot joins an eligible server.",
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle("LuarGuard Free Plan")
+    .setDescription(
+      "Click the button below to claim this server's free dashboard key.\n\n" +
+      "**Free plan includes:**\n" +
+      "• 75 license keys\n" +
+      "• 2 panels\n" +
+      "• 7 days of access\n\n" +
+      "The key can only be claimed once in this server.",
+    )
+    .setColor(0x2b2d31)
+    .setFooter({ text: `Expires ${trial.expiresAt.toISOString().slice(0, 10)}` });
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId("free_key")
+      .setLabel("Free key")
+      .setStyle(ButtonStyle.Success),
+  );
+
+  const channel = interaction.channel;
+  if (!channel || !channel.isSendable()) {
+    await interaction.reply({ content: "❌ I cannot send messages in this channel.", ephemeral: true });
+    return;
+  }
+
+  await channel.send({ embeds: [embed], components: [row] });
+  await interaction.reply({ content: "✅ Free key embed posted.", ephemeral: true });
+}
+
+async function handleFreeKeyButton(interaction: ButtonInteraction): Promise<void> {
+  const guildId = interaction.guildId;
+  if (!guildId) {
+    await interaction.reply({ content: "❌ This button only works inside a server.", ephemeral: true });
+    return;
+  }
+
+  const [trial] = await db
+    .select()
+    .from(freeTrialsTable)
+    .where(eq(freeTrialsTable.guildId, guildId));
+
+  if (!trial || trial.status !== "active" || trial.expiresAt <= new Date()) {
+    await interaction.reply({ content: "❌ This server's free trial is no longer active.", ephemeral: true });
+    return;
+  }
+
+  if (trial.claimedByUserId) {
+    await interaction.reply({
+      content: "❌ This server's free key has already been claimed. A free key can only be used once per server.",
+      ephemeral: true,
+    });
+    return;
+  }
+
+  // The WHERE clause makes the claim atomic: two simultaneous button clicks
+  // cannot both receive the same server's one-time free key.
+  const [claimed] = await db
+    .update(freeTrialsTable)
+    .set({
+      claimedByUserId: interaction.user.id,
+      claimedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(freeTrialsTable.guildId, guildId),
+        isNull(freeTrialsTable.claimedByUserId),
+        eq(freeTrialsTable.status, "active"),
+        gt(freeTrialsTable.expiresAt, new Date()),
+      ),
+    )
+    .returning();
+
+  if (!claimed) {
+    await interaction.reply({
+      content: "❌ This server's free key was just claimed by someone else.",
+      ephemeral: true,
+    });
+    return;
+  }
+
+  await markDashboardKeyUsed(claimed.dashboardKeyId!, guildId);
+  await logEvent(guildId, "free_key_claimed", `Free dashboard key claimed by ${interaction.user.tag}`, {
+    dashboardKeyId: claimed.dashboardKeyId,
+    claimedByUserId: interaction.user.id,
+  });
+
+  await interaction.reply({
+    content:
+      "✅ **Free key claimed!**\n\n" +
+      `Dashboard/login key: \`${claimed.loginKey}\`\n\n` +
+      "Use this key on the Dashboard or with `/login <key>`. " +
+      "It is limited to 75 license keys, 2 panels, and expires with this server's 7-day free plan.",
     ephemeral: true,
   });
 }
@@ -1024,6 +1262,11 @@ async function handleKey123(interaction: ChatInputCommandInteraction): Promise<v
 }
 
 async function handleButton(interaction: ButtonInteraction): Promise<void> {
+  if (interaction.customId === "free_key") {
+    await handleFreeKeyButton(interaction);
+    return;
+  }
+
   const [action, panelIdStr] = interaction.customId.split(":");
   const panelId = Number(panelIdStr);
   if (isNaN(panelId)) {

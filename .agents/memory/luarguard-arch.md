@@ -30,6 +30,15 @@ description: Key architecture decisions for LuarGuard — key systems, routing, 
 - `/loader/script/:panelId` serves the bootstrap Lua that fetches the real payload.
 - These routes are mounted at the root (not under `/api`) in `app.ts` via `loaderFilesRouter`.
 
+## Free Plan
+- A guild's free dashboard key is created when the bot joins an eligible server, and `/freekey` posts the one-time claim button.
+- Claiming is atomic and guild-bound: only one member can claim the server's free key; the key then works for Dashboard login and Discord `/login`.
+- Free access is 7 days, capped at 75 license keys and 2 panels; the bot leaves when the trial expires.
+
+**Why:** The free offer must be usable from both Discord and the web dashboard while preventing repeated free-key claims in the same server.
+
+**How to apply:** Keep claim state on the guild's `free_trials` row and use an atomic `UPDATE ... WHERE claimed_by_user_id IS NULL` for any future claim UI.
+
 ## Discord Bot
 - `src/discord/bot.ts` handles: `/createpanel`, `/createkey`, `/login`, `/whitelist`, `/blacklist`, `/hwid-reset`, `/status`, free trial management, and auto-leave logic.
 - Bot starts only when `DISCORD_BOT_TOKEN` and `DISCORD_CLIENT_ID` are set.

@@ -44,7 +44,7 @@ export const Route = createFileRoute("/admin")({
 });
 
 const PLAN_OPTIONS = [
-  { value: "free", label: "Free (50 keys)" },
+  { value: "free", label: "Free (75 keys)" },
   { value: "basic", label: "Basic (300 keys)" },
   { value: "pro", label: "Pro (700 keys)" },
   { value: "premium", label: "Premium (1250 keys)" },

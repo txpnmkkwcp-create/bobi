@@ -145,10 +145,12 @@ export async function requireDashboardSession(
       .from(dashboardKeysTable)
       .where(eq(dashboardKeysTable.id, session.keyId));
     key = keyRow ?? null;
-    // If the underlying key was revoked, invalidate the session.
-    if (key && key.status === "revoked") {
+    // If the underlying key was revoked or expired, invalidate the session.
+    if (key && (key.status === "revoked" || key.expiresAt <= new Date())) {
       await db.delete(dashboardSessionsTable).where(eq(dashboardSessionsTable.id, session.id));
-      res.status(401).json({ error: "Key has been revoked" });
+      res.status(401).json({
+        error: key.status === "revoked" ? "Key has been revoked" : "Key has expired",
+      });
       return null;
     }
   }

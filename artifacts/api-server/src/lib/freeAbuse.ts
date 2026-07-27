@@ -33,10 +33,10 @@ export function createFreeRateLimiter(
 }
 
 export const FREE_LIMITS = {
-  dailyKeys: 3,
-  hourlyKeys: 1,
-  maxPanels: 1,
-  keyLifetimeDays: 1,
+  dailyKeys: 75,
+  hourlyKeys: 75,
+  maxPanels: 2,
+  keyLifetimeDays: 7,
   // Forgiveness: reduce abuse score every 24h.
   abuseScoreDecayHours: 24,
   abuseScoreThreshold: 5,
@@ -177,10 +177,6 @@ export async function evaluateAbuseAndMaybeSuspend(guildId: string): Promise<voi
 
   const windows = resetRollingWindows(trial);
   let score = trial.abuseScore;
-
-  // Rapid key generation is a strong abuse signal.
-  if (windows.hourlyKeysUsed >= 3) score += 2;
-  if (windows.dailyKeysUsed >= 5) score += 2;
 
   // Decay old abuse score.
   const now = new Date();

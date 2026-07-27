@@ -1,0 +1,2 @@
+- [LuarGuard brand identity](luarguard-brand.md) — Logo color palette (deep blue/silver) drives the dashboard theme, not purple.
+- [LuarGuard architecture](luarguard-arch.md) — Two key systems (dashboard vs license), TanStack Router, custom apiFetch client (no generated hooks in dashboard).

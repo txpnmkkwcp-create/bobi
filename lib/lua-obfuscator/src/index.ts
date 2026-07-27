@@ -261,7 +261,7 @@ function encryptBytes(s: string, method: StringMethod, key: number): number[] {
 
 /**
  * Build a Lua decoder function.
- * FIX 7: ~ replaced with bit32.bxor() for LuaU/Roblox compatibility.
+ * Uses a pure-Lua bxor helper (works in Lua 5.1 environments, no bit32 dependency).
  */
 function buildDecoder(fnName: string, method: StringMethod, rng: () => number): string {
   const used = new Set<string>();
@@ -270,28 +270,53 @@ function buildDecoder(fnName: string, method: StringMethod, rng: () => number): 
   const varC  = makeConfusableName(rng, used);
   const argB  = makeConfusableName(rng, used);
   const argK  = makeConfusableName(rng, used);
+  const varBx = makeConfusableName(rng, used);
 
-  let innerExpr: string;
+  let body: string;
   switch (method) {
     case 'xor':
-      // FIX 7: was `argB[varI] ~ argK` (Lua 5.4 only); now bit32.bxor for LuaU
-      innerExpr = `string.char(bit32.bxor(${argB}[${varI}],${argK}))`; break;
+      body =
+        `  local function ${varBx}(${varC},${varI})\n` +
+        `    local ${varR},${argB}=0,1\n` +
+        `    while ${varC}>0 or ${varI}>0 do\n` +
+        `      if(${varC}%2)~=(${varI}%2)then ${varR}=${varR}+${argB}end\n` +
+        `      ${varC}=math.floor(${varC}/2)${varI}=math.floor(${varI}/2)${argB}=${argB}*2\n` +
+        `    end\n` +
+        `    return ${varR}\n` +
+        `  end\n` +
+        `  local ${varC}={}\n` +
+        `  for ${varI}=1,#${argB} do\n` +
+        `    ${varC}[${varI}]=string.char(${varBx}(${argB}[${varI}],${argK}))\n` +
+        `  end\n` +
+        `  return table.concat(${varC})\n`;
+      break;
     case 'add':
-      innerExpr = `(function(${varC}) if ${varC}<0 then ${varC}=${varC}+256 end return string.char(${varC}) end)(${argB}[${varI}]-${argK})`; break;
+      body =
+        `  local ${varR}={}\n` +
+        `  for ${varI}=1,#${argB} do\n` +
+        `    ${varR}[${varI}]=(function(${varC}) if ${varC}<0 then ${varC}=${varC}+256 end return string.char(${varC}) end)(${argB}[${varI}]-${argK})\n` +
+        `  end\n` +
+        `  return table.concat(${varR})\n`;
+      break;
     case 'flip':
-      // FIX 7: was `(255-argB[varI]) ~ argK`; now bit32.bxor for LuaU
-      innerExpr = `string.char(bit32.bxor(255-${argB}[${varI}],${argK}))`; break;
+      body =
+        `  local function ${varBx}(${varC},${varI})\n` +
+        `    local ${varR},${argB}=0,1\n` +
+        `    while ${varC}>0 or ${varI}>0 do\n` +
+        `      if(${varC}%2)~=(${varI}%2)then ${varR}=${varR}+${argB}end\n` +
+        `      ${varC}=math.floor(${varC}/2)${varI}=math.floor(${varI}/2)${argB}=${argB}*2\n` +
+        `    end\n` +
+        `    return ${varR}\n` +
+        `  end\n` +
+        `  local ${varC}={}\n` +
+        `  for ${varI}=1,#${argB} do\n` +
+        `    ${varC}[${varI}]=string.char(${varBx}(255-${argB}[${varI}],${argK}))\n` +
+        `  end\n` +
+        `  return table.concat(${varC})\n`;
+      break;
   }
 
-  return (
-    `local function ${fnName}(${argB},${argK})\n` +
-    `  local ${varR}={}\n` +
-    `  for ${varI}=1,#${argB} do\n` +
-    `    ${varR}[${varI}]=${innerExpr}\n` +
-    `  end\n` +
-    `  return table.concat(${varR})\n` +
-    `end\n`
-  );
+  return `local function ${fnName}(${argB},${argK})\n${body}end\n`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -322,11 +347,9 @@ function obfuscateInt(value: number, rng: () => number): string {
       return `(0x${value.toString(16).toUpperCase()})`;
     }
     case 6: {
-      // FIX 7: was `(a~b~c)` (Lua 5.4 XOR); now bit32.bxor for LuaU
-      const a = Math.floor(rng() * 0xff);
-      const b = Math.floor(rng() * 0xff);
-      const c = value ^ a ^ b;
-      return `(bit32.bxor(${a},bit32.bxor(${b},${c})))`;
+      // Pure-Lua XOR decomposition: (a - offset) where offset = a - value
+      const a = value + ri(1, 50, rng);
+      return `(${a}-${a - value})`;
     }
     default: return String(value);
   }
@@ -440,9 +463,8 @@ function randomJunkLine(rng: () => number, freshPool: Set<string>): string {
     case 2: return `if ${alwaysFalse(rng)} then local ${v}=0 end`;
     case 3: { const v2 = makeConfusableName(rng, freshPool); return `local function ${v}() local ${v2}=1 return ${v2} end`; }
     case 4: {
-      // FIX 7: was `a~b` (Lua 5.4 XOR); now bit32.bxor for LuaU
-      const a = ri(1,127,rng); const b = ri(1,127,rng);
-      return `local ${v}=bit32.bxor(${a},${b})`;
+      const a = ri(1,99,rng); const b = ri(1,99,rng);
+      return `local ${v}=${a}*${b}+${ri(1,9,rng)}`;
     }
     case 5: return `local ${v}=(function() return nil end)()`;
     case 6: { const v2 = makeConfusableName(rng, freshPool); return `local ${v}=0 if ${alwaysTrue(rng)} then ${v}=${ri(1,9,rng)} end`; }

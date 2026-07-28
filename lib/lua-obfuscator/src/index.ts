@@ -279,8 +279,8 @@ function buildDecoder(fnName: string, method: StringMethod, rng: () => number): 
         `  local function ${varBx}(${varC},${varI})\n` +
         `    local ${varR},${argB}=0,1\n` +
         `    while ${varC}>0 or ${varI}>0 do\n` +
-        `      if(${varC}%2)~=(${varI}%2)then ${varR}=${varR}+${argB}end\n` +
-        `      ${varC}=math.floor(${varC}/2)${varI}=math.floor(${varI}/2)${argB}=${argB}*2\n` +
+        `      if (${varC}%2) ~= (${varI}%2) then ${varR} = ${varR} + ${argB} end\n` +
+        `      ${varC} = math.floor(${varC}/2); ${varI} = math.floor(${varI}/2); ${argB} = ${argB} * 2\n` +
         `    end\n` +
         `    return ${varR}\n` +
         `  end\n` +
@@ -294,7 +294,7 @@ function buildDecoder(fnName: string, method: StringMethod, rng: () => number): 
       body =
         `  local ${varR}={}\n` +
         `  for ${varI}=1,#${argB} do\n` +
-        `    ${varR}[${varI}]=(function(${varC}) if ${varC}<0 then ${varC}=${varC}+256 end return string.char(${varC}) end)(${argB}[${varI}]-${argK})\n` +
+        `    ${varR}[${varI}] = (function(${varC}) if ${varC} < 0 then ${varC} = ${varC} + 256 end; return string.char(${varC}) end)(${argB}[${varI}] - ${argK})\n` +
         `  end\n` +
         `  return table.concat(${varR})\n`;
       break;
@@ -303,8 +303,8 @@ function buildDecoder(fnName: string, method: StringMethod, rng: () => number): 
         `  local function ${varBx}(${varC},${varI})\n` +
         `    local ${varR},${argB}=0,1\n` +
         `    while ${varC}>0 or ${varI}>0 do\n` +
-        `      if(${varC}%2)~=(${varI}%2)then ${varR}=${varR}+${argB}end\n` +
-        `      ${varC}=math.floor(${varC}/2)${varI}=math.floor(${varI}/2)${argB}=${argB}*2\n` +
+        `      if (${varC}%2) ~= (${varI}%2) then ${varR} = ${varR} + ${argB} end\n` +
+        `      ${varC} = math.floor(${varC}/2); ${varI} = math.floor(${varI}/2); ${argB} = ${argB} * 2\n` +
         `    end\n` +
         `    return ${varR}\n` +
         `  end\n` +
